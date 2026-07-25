@@ -10,6 +10,10 @@ from backend.agent.configuration import get_default_model_id
 from backend.agent.llm import OpenAICompatibleLLM
 from backend.agent.constant import *
 from backend.agent.jsonUtils import *
+from backend.agent.search_cache import (
+    get_cached,
+    set_cached
+)
 
 import os
 import copy
@@ -225,6 +229,12 @@ class WebSearchAgent(MCPAgent):
         except Exception as e:
             step_prompt = self.step_prompt
 
+        # 优先访问缓存
+        count = kwargs.get("count", 10)
+        cache = get_cached(prompt, count=count)
+        if cache is not None:
+            return cache
+
         api_key = os.getenv("LLM_API_KEY")
         app_id = os.getenv("MCP_APP_ID")
 
@@ -247,6 +257,11 @@ class WebSearchAgent(MCPAgent):
                     biz_params=kwargs,
                     )
                 response = self.extract_pages_from_mcp_response(response, None)
+
+                # 缓存结果
+                if response is not None:
+                    set_cached(prompt, count, result=response)
+
                 return response
 
             except Exception as e:
