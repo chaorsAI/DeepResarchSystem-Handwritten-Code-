@@ -2,6 +2,7 @@
 
 """
 搜索缓存 — Redis 后端，多实例共享，TTL 自动过期。
+新增特性：本地缓存→Redis 自动回填，解决 Redis 宕机恢复后的数据分裂问题。
 
 缓存 MCP 网页搜索结果，以 (prompt, count) 为 key，避免跨线程和跨实例的
 重复 API 调用。Redis 不可用时自动降级为进程内内存缓存。
@@ -28,8 +29,8 @@ import redis
 from loguru import logger
 
 # ── configuration ─────────────────────────────────────────────────────
-DEFAULT_TTL = 3600  # 秒（1 小时）
-TRUNCATE_LEN = 80   # 日志中截断 query / title 时的最大字符数
+DEFAULT_TTL = 7200  # 秒（2 小时）
+TRUNCATE_LEN = 100   # 日志中截断 query / title 时的最大字符数
 REDIS_KEY_PREFIX = "search_cache"
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
@@ -38,6 +39,7 @@ _redis_client: redis.Redis | None = None
 _redis_available: bool | None = None  # None=未检测, True=可用, False=不可用
 
 # ── 降级：内存缓存（Redis 不可用时使用）────────────────────────────────
+# 对齐 Redis 结构，float 存储 ttl 过期时间戳
 _fallback_cache: dict[str, tuple[float, list[dict]]] = {}
 _fallback_lock = threading.Lock()
 
@@ -57,15 +59,58 @@ def get_cached(prompt: str, count: int = 10) -> Optional[list[dict]]:
             if raw is None:
                 logger.info(f"[Cache] ✗ MISS — '{prompt[:TRUNCATE_LEN]}' 未命中，将通过MCP搜索")
                 return None
-            result = json.loads(raw)
-            remaining_ttl = r.ttl(key)
+
+            result_redis = json.loads(raw)
+            # key 距离被删除还有多少时间(s)
+            remaining_redis = r.ttl(key)
+
+            # 回填机制:从本地缓存更新数据（加锁保证线程安全）
+            with _fallback_lock:
+                if key in _fallback_cache:
+                    ttl, result_local = _fallback_cache[key]
+                    remaining_local = ttl - time.time()
+                    # 核心逻辑：本地数据比 Redis 更新，触发回写
+                    if remaining_local > remaining_redis:
+                        logger.info(
+                            f"[Cache] 🔄 检测到本地缓存更新于 Redis "
+                            f"(本地ts={remaining_local:.0f}, Redis ts={remaining_redis:.0f})，触发回写 → Redis"
+                        )
+                        try:
+                            # 用本地最新数据覆盖 Redis，重置 TTL
+                            payload_to_write = {
+                                "data": result_local,
+                                "ts": time.time()
+                            }
+                            # 宽松重置，直接使用 DEFAULT_TTL 重置。搜索场景下可用
+                            r.setex(key, DEFAULT_TTL, json.dumps(payload_to_write, ensure_ascii=False))
+                            logger.info(f"[Cache] ✅ 回写 Redis 成功 (key={key[:TRUNCATE_LEN]})")
+                            # 使用本地最新数据返回
+                            result = result_local
+                        except Exception as write_exc:
+                            logger.warning(f"[Cache] ❌ 回写 Redis 失败: {write_exc}，返回本地数据")
+                            # 回写失败不影响返回本地数据，保证可用性
+                            result = result_local
+                    else:
+                        # Redis 数据更新或持平，同步到本地缓存，保持数据一致
+                        logger.debug(
+                            f"[Cache] Redis 数据更新于本地，同步到本地缓存 "
+                            f"(Redis ts={remaining_redis:.0f}, 本地ts={remaining_local:.0f})"
+                        )
+                        _fallback_cache[key] = (remaining_redis + time.time(), result_redis)
+                        result = result_redis
+                else:
+                    # 本地无缓存，直接写入本地，实现双向同步
+                    logger.debug(f"[Cache] Redis 命中，写入本地缓存 (key={key[:TRUNCATE_LEN]})")
+                    _fallback_cache[key] = (remaining_redis + time.time(), result_redis)
+                    result = result_redis
+
             titles = [
                 r.get("title", r.get("snippet", "?"))[:TRUNCATE_LEN]
                 for r in result[:3]
             ]
             logger.info(
                 f"[Cache] ✓ HIT — '{prompt[:TRUNCATE_LEN]}' 命中缓存 "
-                f"（{len(result)} 条结果, 剩余TTL={remaining_ttl}s）"
+                f"（{len(result)} 条结果, 剩余TTL={remaining_redis}s）"
             )
             logger.info(f"[Cache]   Top results: {', '.join(titles)}")
             return result
@@ -73,14 +118,14 @@ def get_cached(prompt: str, count: int = 10) -> Optional[list[dict]]:
             logger.warning(f"[Cache] Redis 读取失败 ({type(exc).__name__}): {exc}")
             return None
 
-    # ── 降级：内存缓存路径 ─────────────────────────────────────────
+    # ── 降级：内存缓存路径（Redis 不可用或读取失败时执行） ─────────────────────────────────────────
     with _fallback_lock:
         if key not in _fallback_cache:
             logger.info(f"[Cache] ✗ MISS — '{prompt[:TRUNCATE_LEN]}' 未命中，将通过MCP搜索")
             return None
 
         ts, result = _fallback_cache[key]
-        remaining = DEFAULT_TTL - (time.time() - ts)
+        remaining = ts - time.time()
 
         if remaining <= 0:
             logger.info(
@@ -106,8 +151,17 @@ def set_cached(prompt: str, count: int, result: list[dict]) -> None:
     将搜索结果存入缓存。
     """
     key = _make_key(prompt, count)
-    r = _get_redis()
 
+    # 第一步：始终先写本地内存（兜底，保证当前实例可访问最新数据）
+    with _fallback_lock:
+        _fallback_cache[key] = (time.time() + DEFAULT_TTL, result)
+    logger.info(
+        f"[Cache] stored — '{prompt[:TRUNCATE_LEN]}' "
+        f"（{len(result)} items, TTL={DEFAULT_TTL}s）→ 内存"
+    )
+
+    # 第二步：尝试写 Redis（共享，失败不影响主流程）
+    r = _get_redis()
     if r is not None:
         # ── Redis 路径：SETEX 自带 TTL ────────────────────────────
         try:
@@ -119,15 +173,6 @@ def set_cached(prompt: str, count: int, result: list[dict]) -> None:
         except Exception as exc:
             logger.warning(f"[Cache] Redis 写入失败 ({type(exc).__name__}): {exc}")
         return
-
-    # ── 降级：内存缓存路径 ─────────────────────────────────────────
-    with _fallback_lock:
-        _fallback_cache[key] = (time.time(), result)
-    logger.info(
-        f"[Cache] stored — '{prompt[:TRUNCATE_LEN]}' "
-        f"（{len(result)} items, TTL={DEFAULT_TTL}s）→ 内存"
-    )
-
 
 def clear_cache() -> None:
     """
@@ -184,12 +229,15 @@ def cache_stats() -> dict:
         entries = []
         for key, (ts, res) in _fallback_cache.items():
             entries.append({
-                "remaining_ttl": max(0, DEFAULT_TTL - (now - ts)),
+                "remaining_ttl": max(0, now - ts),
                 "result_count": len(res),
             })
     return {
+        # 缓存数
         "total_entries": len(entries),
+        # 平均每条缓存包含多少结果
         "avg_results": sum(e["result_count"] for e in entries) / max(len(entries), 1),
+        # 最近快过期数据
         "oldest_ttl": min((e["remaining_ttl"] for e in entries), default=0),
         "backend": "memory",
     }
@@ -221,6 +269,7 @@ def _make_key(prompt: str, count: int) -> str:
     """
     生成确定性的缓存 key。
     """
+    # 防御性编程：去除首尾空白字符
     payload = f"{prompt.strip()}:{count}"
     return f"{REDIS_KEY_PREFIX}:{hashlib.md5(payload.encode('utf-8')).hexdigest()}"
 

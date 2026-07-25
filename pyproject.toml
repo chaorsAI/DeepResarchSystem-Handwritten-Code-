@@ -71,16 +71,21 @@ dev = [
 # ===================== UV 核心配置（修复 Intel Mac + 镜像兼容问题/目前主要是 torch）=====================
 # 强制指定当前环境：macOS 系统 + Intel(x86_64) 芯片，让 uv 只安装兼容的包
 [tool.uv]
+# 新增：延长下载超时时间（解决网络报错）
+http-timeout = 120  # 秒
 required-environments = [
     "sys_platform == 'darwin' and platform_machine == 'x86_64'",
 ]
 # 允许跨多个镜像源查找包
 index-strategy = "unsafe-best-match"
-# 新增：延长下载超时时间（解决网络报错）
-http-timeout = 120  # 秒
 # 新增：失败自动重试
 retry = true
 retry-max-attempts = 5
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["backend*"] # 或者只保留一个主包
+
 
 # PyTorch 官方专用源
 [[tool.uv.index]]
