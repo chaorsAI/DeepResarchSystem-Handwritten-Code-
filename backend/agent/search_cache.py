@@ -237,7 +237,7 @@ def cache_stats() -> dict:
         "total_entries": len(entries),
         # 平均每条缓存包含多少结果
         "avg_results": sum(e["result_count"] for e in entries) / max(len(entries), 1),
-        # 最近快过期数据
+        # 最老数据还有多久到期
         "oldest_ttl": min((e["remaining_ttl"] for e in entries), default=0),
         "backend": "memory",
     }
