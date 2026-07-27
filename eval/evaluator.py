@@ -214,7 +214,7 @@ class Evaluator:
                 result.query_score = self.judger.evaluate_queries(
                     research_topic=cfg.topic,
                     queries=query_list,
-                    rationale="（内部推理未捕获；参见计划上下文）",
+                    reason="（内部推理未捕获；参见计划上下文）",
                 )
 
                 # 评估计划 → 查询对齐（针对用于研究的计划）

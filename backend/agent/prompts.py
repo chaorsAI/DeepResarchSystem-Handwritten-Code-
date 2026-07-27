@@ -146,7 +146,9 @@ plan_reflection_instructions = """# 任务目标
 让我们开始任务吧
 """
 
-query_writer_instructions = """# 任务说明
+query_writer_instructions = """# 角色定义
+你是一个主题研究拆解大师，你擅长将给定的研究主题拆解为不同的子主题，并给出这么拆解的理由，最后按照给定的格式输出结果
+# 任务说明
 你的任务是根据当前的研究主题决定多个用于网络搜索的标题，这些标题会被用于从网页搜集信息，并整合成一份专业的研究报告
 
 # Instruction
@@ -159,7 +161,7 @@ query_writer_instructions = """# 任务说明
 # Output Format
 你生成的内容应该是一个标准的json格式的内容，并包含两个字端
 <param>
- <attribute>rationale</attribute>
+ <attribute>reason</attribute>
  <type>string</type>
  <description>你的思考，即为什么要产出如下的几个搜索主题</description>
 </param>
@@ -172,7 +174,7 @@ query_writer_instructions = """# 任务说明
 下面是一个输出样例
 ```json
 {
- "rationale": "xxxx",
+ "、reason": "xxxx",
  "query": ["搜索主题1", "搜索主题2", ...]
 }
 ```
