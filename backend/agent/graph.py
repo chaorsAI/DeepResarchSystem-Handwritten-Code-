@@ -39,7 +39,7 @@ from IPython.display import Image, display
 
 from langgraph.graph import StateGraph
 from langchain_core.runnables import RunnableConfig
-from langgraph.types import Send
+from langgraph.types import Send,Command
 from langchain_core.messages import AIMessage
 from langgraph.types import interrupt
 from langgraph.graph import StateGraph, START, END
@@ -366,9 +366,36 @@ builder.add_node(SEARCH_REPLAN, lambda state, config: {"plan_status": "unconfirm
 #         "prompt": "请确认当前执行计划，同意请输入confirm，拒绝请输入reject"
 #     })
 #
-#     # 将用户反馈写入状态，供下游节点使用
-#     return {"user_feedback": feedback}
+#     # 2. 当 Command(resume=...) 被调用时，代码从这里恢复执行
+#     logger.info(f"收到人工反馈: {human_response}")
 #
+#     action = feedback.get("action", "reject")
+#     feedback = feedback.get("feedback", "")
+#
+#     # 3. 根据人工反馈更新状态
+#     if action == "confirm":
+#         logger.info("计划已确认，标记为 confirmed")
+#         return {
+#             "plan_status": "confirmed",
+#             "user_feedback": feedback,
+#             "messages": [AIMessage(content=f"用户确认了计划: {feedback}")]
+#         }
+#     elif action == "reject":
+#         logger.info("计划被拒绝，标记为 rejected")
+#         return {
+#             "plan_status": "rejected",
+#             "user_feedback": feedback,
+#             "messages": [AIMessage(content=f"用户拒绝了计划: {feedback}")]
+#         }
+#     else:
+#         # 如果用户提供了修改意见，视为拒绝并要求重规划
+#         logger.info("收到修改意见，将用于重新规划")
+#         return {
+#             "plan_status": "rejected",
+#             "user_feedback": feedback,
+#             "messages": [AIMessage(content=f"用户建议修改: {feedback}")]
+#         }
+
 # # 基于用户真实反馈决策
 # def search_replan(state: OverallState):
 #     if state["user_feedback"] == "reject":
@@ -395,3 +422,30 @@ builder.add_edge(FINAL_ANSWER_NODE, END)
 graph = builder.compile(name=DEEP_RESEARCH_AGENT)
 
 display(Image(graph.get_graph().draw_mermaid_png(output_file_path='./graph_images/HITL版.png')))
+
+
+# --- 外部调用示例---
+"""
+# 1. 首次调用，触发中断
+config = {"configurable": {"thread_id": "test_thread_001"}}
+initial_state = {"messages": [("user", "研究一下LangGraph的HITL机制")]}
+result = graph.invoke(initial_state, config)
+# 此时 result 会包含 interrupt 信息，但不会完成执行
+
+# 2. 恢复执行：用户确认计划
+resume_command = Command(resume={
+    "action": "confirm",
+    "feedback": "计划看起来不错，开始吧"
+})
+result_after_resume = graph.invoke(resume_command, config)
+# 此时图会从 interrupt 处继续执行
+
+# 3. 恢复执行：用户拒绝计划
+resume_command_reject = Command(resume={
+    "action": "reject",
+    "feedback": "请增加对生产环境稳定性的分析"
+})
+result_after_reject = graph.invoke(resume_command_reject, config)
+# 此时图会进入 SEARCH_REPLAN 节点，重新生成计划
+
+"""
