@@ -249,4 +249,4 @@ _builder.add_edge(_POLISHNODE, END)
 
 writer_agent_graph = _builder.compile(name=SUB_WRITER_AGENT)
 
-display(Image(writer_agent_graph.get_graph().draw_mermaid_png(output_file_path="../graph_images/WriterAgent子图-带评审.png")))
+# display(Image(writer_agent_graph.get_graph().draw_mermaid_png(output_file_path="../graph_images/WriterAgent子图-带评审.png")))

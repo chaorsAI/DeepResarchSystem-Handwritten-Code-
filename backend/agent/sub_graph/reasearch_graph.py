@@ -212,7 +212,7 @@ _builder.add_conditional_edges(CRITIQUE_NODE, _route_after_critique, [WEB_SEARCH
 
 research_agent_graph = _builder.compile(name=SUB_RESEARCH_AGENT)
 
-display(Image(research_agent_graph.get_graph().draw_mermaid_png(output_file_path="../graph_images/ResearchAgent子图.png")))
+# display(Image(research_agent_graph.get_graph().draw_mermaid_png(output_file_path="../graph_images/ResearchAgent子图.png")))
 
 
 
