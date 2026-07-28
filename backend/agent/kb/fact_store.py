@@ -1,4 +1,5 @@
-"""基于 Milvus 的研究知识库事实存储库。
+"""
+基于 Milvus 的研究知识库事实存储库。
 
 使用 MilvusClient API（PyMilvus 2.5+）实现以下功能：
   - 集合管理（首次使用时自动创建）
