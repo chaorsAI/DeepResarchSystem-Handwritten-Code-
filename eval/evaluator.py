@@ -15,6 +15,12 @@ import textwrap
 from dataclasses import dataclass, field
 from dotenv import load_dotenv
 from typing import Any, Dict, List
+# infra/hook_protocol.py
+from abc import ABC, abstractmethod
+from contextlib import AbstractContextManager
+# from infra.hook_protocol import CaptureHook
+from contextlib import contextmanager
+from contextlib import ExitStack
 
 from loguru import logger
 
@@ -26,11 +32,11 @@ class TopicCfg:
     """
     每个主题的评估运行配置。
     """
-    topic: str
-    initial_search_query_count: int = 2
-    max_research_loops: int = 2
-    user_feedback: str | None = None
-    expected_intent: str | None = None
+    topic: str                              # 研究主题。Agent 的入口，也是 judge 的核心
+    initial_search_query_count: int = 5     # 搜索主题数量
+    max_research_loops: int = 3             # 调研的最大循环次数
+    user_feedback: str | None = None        # 用户反馈。用于模拟 HITL
+    expected_intent: str | None = None      # 预期内容。用于模拟 HITL
 
 @dataclass
 class E2EResult:
@@ -65,6 +71,18 @@ class EvalReport:
     component_results: list[ComponentResult] = field(default_factory=list)
 
 
+class CaptureHook(ABC):
+    """
+    捕获钩子的抽象基类（接口）
+    """
+    @abstractmethod
+    def get_context(self) -> AbstractContextManager:
+        """
+        返回一个上下文管理器，用于 with 语句
+        """
+        pass
+
+# 具体的 WebSearchCapture 适配器
 class WebSearchCapture:
     """
     业务实体：负责捕获搜索结果。
@@ -74,6 +92,15 @@ class WebSearchCapture:
 
     def __init__(self):
         self.raw_results: List[Dict[str, Any]] = []
+
+    def get_context(self) -> AbstractContextManager:
+        """
+        实现协议：返回一个激活 HookContext 的上下文管理器
+        """
+        return HookContext(
+            target=(agent.WebSearchAgent, "step"),
+            post_hook=self.post_hook_handler
+        )
 
     def post_hook_handler(self, result: Any, args: tuple, kwargs: dict) -> Any:
         """
@@ -159,7 +186,7 @@ class Evaluator:
                 results.append(E2EResult(topic=cfg.topic, error=str(exc)))
         return results
 
-    # --- 端到端 ---
+    # --- 组件级 ---
     def run_components(self, topics: list[TopicCfg]) -> list[ComponentResult]:
         """
         对每个主题独立评估各个 agent 节点。
@@ -177,100 +204,242 @@ class Evaluator:
     def _eval_components(self, cfg: TopicCfg) -> ComponentResult:
         result = ComponentResult(topic=cfg.topic)
 
-        # 通过共享辅助方法运行完整流水线（如配置了反馈则处理反馈）
-        agent_result = self._invoke_search_agent(cfg)
+        # 1. 实例化业务捕获器
+        capture = WebSearchCapture()
 
-        # 原始计划
+        # 2. 调用 Agent，注入钩子
+        agent_result = self._invoke_search_agent_feedback(
+            cfg,
+            capture_hooks=[capture]  # 注入插座
+        )
+
         plan_a = agent_result["plan_a"]
-        # 原始计划不通过，重新规划的计划
         plan_b = agent_result["plan_b"]
-        # 实际执行行为
         actual_behavior = agent_result["actual_behavior"]
         phase2 = agent_result["phase2_state"]
 
-        # 实际用于研究的计划
         effective_plan = plan_b if plan_b else plan_a
 
-        # 评估计划（用于研究的那个）
+        # --- 评估计划 ---
         if effective_plan:
             result.plan_score = self.judge.evaluate_plan(
                 research_topic=cfg.topic, plan=effective_plan
             )
 
-            # 评估计划反思（仅在提供了用户反馈时）
-            if cfg.user_feedback and cfg.expected_intent:
-                result.plan_reflection_score = self.judger.evaluate_plan_reflection(
-                    original_plan=plan_a,
-                    user_feedback=cfg.user_feedback,
-                    new_plan=plan_b,
-                    actual_behavior=actual_behavior,
-                    expected_intent=cfg.expected_intent,
-                )
+        # --- 评估计划反思 ---
+        if cfg.user_feedback and cfg.expected_intent:
+            result.plan_reflection_score = self.judge.evaluate_plan_reflection(
+                original_plan=plan_a,
+                user_feedback=cfg.user_feedback,
+                new_plan=plan_b,
+                actual_behavior=actual_behavior,
+                expected_intent=cfg.expected_intent,
+            )
 
-            # 评估搜索查询
-            search_queries = phase2.get("search_query", [])
-            if search_queries:
-                query_list = list(search_queries) if isinstance(search_queries, list) else []
-                result.query_score = self.judger.evaluate_queries(
-                    research_topic=cfg.topic,
-                    queries=query_list,
-                    reason="（内部推理未捕获；参见计划上下文）",
-                )
+        # --- 评估搜索查询 ---
+        search_queries = phase2.get("search_query", [])
+        query_list = list(search_queries) if isinstance(search_queries, list) else []
 
-                # 评估计划 → 查询对齐（针对用于研究的计划）
-                if effective_plan and query_list:
-                    result.plan_query_alignment_score = (
-                        self.judger.evaluate_plan_query_alignment(
-                            plan=effective_plan,
-                            queries=query_list
-                        )
+        if query_list:
+            result.query_score = self.judge.evaluate_queries(
+                research_topic=cfg.topic,
+                queries=query_list,
+                rationale="（内部推理未捕获；参见计划上下文）",
+            )
+
+            if effective_plan:
+                result.plan_query_alignment_score = (
+                    self.judge.evaluate_plan_query_alignment(
+                        plan=effective_plan, queries=query_list
                     )
-
-            # 评估摘要保真度（针对每个捕获的原始搜索结果）
-            web_search_results = phase2.get("web_search_result", [])
-            for idx, (raw, summary) in enumerate(zip(raw_results, web_search_results)):
-                if not raw or not summary:
-                    continue
-                score = self.judger.evaluate_summarization(
-                    search_query=raw.get("query", ""),
-                    raw_search_results=json.dumps(raw.get("pages", []), ensure_ascii=False, indent=2),
-                    summary=str(summary),
-                )
-                if score:
-                    result.summarization_scores.append(score)
-
-            # 评估反思
-            is_sufficient = phase2.get("is_sufficient")
-            if is_sufficient is not None:
-                result.critique_score = self.judger.evaluate_critique(
-                    research_topic=cfg.topic,
-                    summaries="\n---\n".join(
-                        str(s) for s in phase2.get("web_search_result", [])
-                    ),
-                    is_sufficient=bool(is_sufficient),
-                    knowledge_gap=phase2.get("knowledge_gap", ""),
-                    follow_up_queries=phase2.get("follow_up_queries", []),
                 )
 
-            # 评估最终报告中的引用
-            report = agent_result["report"]
-            if report:
-                sources = agent_result["sources"]
-                if sources and sources != "[]":
-                    result.citation_score = self.judger.evaluate_citations(
-                        sources=sources, report=report
-                    )
+        # --- 评估摘要保真度（核心改进：按 Query 关联）---
+        web_search_results = phase2.get("web_search_result", [])
+        summary_list = web_search_results if isinstance(web_search_results, list) else [web_search_results]
 
-            return result
+        for query, summary in zip(query_list, summary_list):
+            if not query or not summary:
+                continue
+
+            # 通过业务键（Query）精确获取数据，不再依赖脆弱的索引
+            raw_pages_list = capture.get_raw_pages_by_query(query)
+            if not raw_pages_list:
+                print(f"[WARN] Raw pages missing for query: {query}")
+                continue
+
+            # 通常一个 query 对应一次搜索，取首个结果
+            raw_pages = raw_pages_list[0]
+
+            score = self.judge.evaluate_summarization(
+                search_query=query,
+                raw_search_results=json.dumps(raw_pages, ensure_ascii=False, indent=2),
+                summary=str(summary),
+            )
+            if score:
+                result.summarization_scores.append(score)
+
+        # --- 评估反思 ---
+        is_sufficient = phase2.get("is_sufficient")
+        if is_sufficient is not None:
+            result.critique_score = self.judge.evaluate_critique(
+                research_topic=cfg.topic,
+                summaries="\n---\n".join(str(s) for s in summary_list),
+                is_sufficient=bool(is_sufficient),
+                knowledge_gap=phase2.get("knowledge_gap", ""),
+                follow_up_queries=phase2.get("follow_up_queries", []),
+            )
+
+        # --- 评估引用 ---
+        report = agent_result["report"]
+        if report:
+            sources = agent_result["sources"]
+            if sources and sources != "[]":
+                result.citation_score = self.judge.evaluate_citations(
+                    sources=sources, report=report
+                )
+
+        return result
 
 
-    def _invoke_search_agent(self, cfg: TopicCfg) -> E2EResult:
+    def _invoke_search_agent(self, cfg: TopicCfg, capture_hooks: List[CaptureHook] | None = None) -> E2EResult:
         """
         运行 研究 agent。
 
         当设置了 *cfg.user_feedback* 时，计划确认阶段通过 LLM 意图识别路径
         进行测试；否则使用现有的自动确认行为。
         """
+        try:
+            result = self._invoke_search_agent_feedback(cfg, capture_hooks)
+            return E2EResult(
+                topic=cfg.topic,
+                report=result["report"],
+                sources=result["sources"],
+            )
+        except Exception as exc:
+            logger.error(f"Agent 调用失败: {exc}")
+            return E2EResult(topic=cfg.topic, error=str(exc))
+
+    def _invoke_search_agent_feedback(
+            self,
+            cfg: TopicCfg,
+            capture_hooks: List[CaptureHook] | None = None  # 新增：钩子插槽
+    ) -> dict:
+        """调用 agent，可选择在计划确认阶段模拟用户反馈。
+        支持注入捕获钩子以拦截内部调用（如搜索）。
+
+        返回一个包含以下键的字典：
+            plan_a、plan_b、actual_behavior、report、sources、phase2_state
+        """
+        config = {
+            "configurable": {
+                "thread_id": f"eval-{hash(cfg.topic + (cfg.user_feedback or '')) & 0xFFFF}",
+                "number_of_initial_queries": cfg.initial_search_query_count,
+                "max_research_loops": cfg.max_research_loops,
+            }
+        }
+
+        # ---- 阶段 1：触发计划生成 ----
+        phase1_state = graph.invoke(
+            {"messages": [HumanMessage(content=cfg.topic)]},
+            config=config,
+        )
+        plan_a = phase1_state.get("plan", "")
+
+        # 准备上下文栈（用于管理多个钩子）
+        stack = ExitStack()
+
+        try:
+            # 如果传入了钩子，在进入主逻辑前全部激活
+            if capture_hooks:
+                for hook in capture_hooks:
+                    stack.enter_context(hook.get_context())
+
+            # ---- 核心逻辑：开始监控 ----
+            if cfg.user_feedback is None:
+                # 向后兼容的两阶段自动确认流程
+                phase2_state = graph.invoke(
+                    {
+                        "messages": [
+                            HumanMessage(content=cfg.topic),
+                            *(phase1_state.get("plan_messages", [])),
+                            HumanMessage(content="需求确认"),
+                        ],
+                        "plan": plan_a,
+                        "plan_status": "confirmed",
+                    },
+                    config=config,
+                )
+                actual_behavior = "direct_proceed"
+                plan_b = ""
+            else:
+                # ---- 阶段 2：发送用户反馈 ----
+                phase2_state = graph.invoke(
+                    {
+                        "messages": [
+                            HumanMessage(content=cfg.topic),
+                            *(phase1_state.get("plan_messages", [])),
+                            HumanMessage(content=cfg.user_feedback),
+                        ],
+                        "plan": plan_a,
+                        "plan_status": "confirmed",
+                    },
+                    config=config,
+                )
+
+                plan_status_after_p2 = phase2_state.get("plan_status", "")
+                if plan_status_after_p2 == "unconfirmed":
+                    actual_behavior = "replan_then_proceed"
+                    plan_b = phase2_state.get("plan", "")
+                    # ---- 阶段 3：确认重新计划后的结果（研究） ----
+                    # 注意：这里不再需要手动 patch/unpatch
+                    phase2_state = graph.invoke(
+                        {
+                            "messages": [
+                                HumanMessage(content=cfg.topic),
+                                *(phase2_state.get("plan_messages", [])),
+                                HumanMessage(content="需求确认"),
+                            ],
+                            "plan": plan_b,
+                            "plan_status": "confirmed",
+                        },
+                        config=config,
+                    )
+                elif any(kw in cfg.user_feedback for kw in ["需求确认", "开始研究"]):
+                    actual_behavior = "direct_proceed"
+                    plan_b = ""
+                else:
+                    actual_behavior = "llm_proceed"
+                    plan_b = ""
+            # ---- 核心逻辑：结束监控 ----
+
+        finally:
+            # 确保无论成功或异常，所有钩子都被正确关闭（Unpatch）
+            stack.close()
+
+        # 提取最终报告
+        messages = phase2_state.get("messages", [])
+        report = ""
+        for msg in reversed(messages):
+            if isinstance(msg, AIMessage) and msg.content and len(msg.content) > 200:
+                report = msg.content
+                break
+
+        sources = json.dumps(
+            phase2_state.get("sources_gathered", []),
+            ensure_ascii=False,
+            indent=2,
+        )
+
+        return {
+            "plan_a": plan_a,
+            "plan_b": plan_b,
+            "actual_behavior": actual_behavior,
+            "report": report,
+            "sources": sources,
+            "phase1_state": phase1_state,
+            "phase2_state": phase2_state,
+        }
 
 
 # ---------- 报告格式化 ----------
