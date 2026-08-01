@@ -120,34 +120,6 @@ class WebSearchCapture:
     def get_last(self) -> Dict[str, Any] | None:
         return self.raw_results[-1] if self.raw_results else None
 
-def _get_raw_result(prompt: str):
-    """
-    无侵入 hook 获取 WebSearchAgent 查询到的原始内容
-    评估服务：组装 Hook 框架和业务逻辑
-    :param prompt:
-    :return:
-    """
-    raw_data = None
-    # 1. 实例化业务对象
-    capture = WebSearchCapture()
-
-    # 2. 实例化框架对象，并将业务对象的“方法”作为回调函数注入
-    #    这里完成了依赖注入（DI）
-    with HookContext(
-            target=(agent.WebSearchAgent, "step"),
-            post_hook=capture.post_hook_handler  # 注入回调，而非继承或组合
-    ):
-        # 3. 执行业务流程
-        summary = agent.WebSearchAgent.step(prompt)
-
-    # 4. 从业务对象中提取数据
-    raw_data = capture.get_last()
-
-    logger.info(f"Summary: {summary}")
-    logger.info(f"Raw Data: {raw_data}")
-
-    return raw_data
-
 # ---------- 评估编排器 ----------
 class Evaluator:
     """
@@ -223,7 +195,8 @@ class Evaluator:
         # --- 评估计划 ---
         if effective_plan:
             result.plan_score = self.judge.evaluate_plan(
-                research_topic=cfg.topic, plan=effective_plan
+                research_topic=cfg.topic,
+                plan=effective_plan
             )
 
         # --- 评估计划反思 ---
