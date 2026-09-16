@@ -150,7 +150,7 @@ class WebSearchCapture:
 
     def get_raw_pages_by_query(self, query: str) -> List[Any]:
         """
-        按查询词检索捕获的原始搜索结果页。
+        按查询词检索捕获的原始搜索网页列表。因为一个 query 会因为 knowledge_gap 而多次搜索，所以是 list
 
         匹配策略依次降级：精确匹配 → 去空白归一化匹配 → 子串互含匹配。
         兼容 LLM 生成的查询词与实际发送的 prompt 之间存在微小格式差异的情况。
@@ -168,6 +168,7 @@ class WebSearchCapture:
         if hits:
             return hits
 
+        # 去空白归一化匹配
         normalized = "".join(str(query).split())
         hits = [
             r["pages"] for r in self.raw_results
