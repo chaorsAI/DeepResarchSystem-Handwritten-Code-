@@ -137,8 +137,8 @@ class Agent :
     def __init__(self, model_id="qwen3.8-max") :
         self.llm = OpenAICompatibleLLM(model_id=model_id)
 
-    def __call__(self, prompt) :
-        response = self.llm.generate_response(prompt)
+    def __call__(self, prompt, max_tokens: int | None = None):
+        response = self.llm.generate_response(prompt, max_tokens=max_tokens)
         return response
 
     def set_step_prompt(self, prompt):

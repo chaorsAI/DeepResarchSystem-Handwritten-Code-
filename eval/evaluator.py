@@ -2,25 +2,18 @@
 
 from __future__ import annotations
 
-from backend.agent.configuration import Configuration
-from backend.agent.graph import graph, builder as main_builder
+from backend.agent.graph import builder as main_builder
 from eval.judger import *
 from eval.hook_context import HookContext
 from backend.agent import agent
 
 import asyncio
 import json
-import os
-import sys
-import textwrap
 from dataclasses import dataclass, field
-from dotenv import load_dotenv
 from typing import Any, Dict, List
 # infra/hook_protocol.py
 from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager
-# from infra.hook_protocol import CaptureHook
-from contextlib import contextmanager
 from contextlib import ExitStack
 
 from loguru import logger
@@ -257,21 +250,46 @@ class Evaluator:
 
         effective_plan = plan_b if plan_b else plan_a
 
+        def _safe_judge(evaluate_call, dimension_name: str):
+            """
+            单维度 judge 调用隔离：一个维度失败不得炸掉整个主题评估。
+
+            Args:
+                evaluate_call: 无参可调用对象，内部执行具体维度的 judge 评分
+                dimension_name: 维度名称，用于失败日志
+
+            Returns:
+                评分结果；维度异常时返回 None，其余维度继续评估
+            """
+            try:
+                return evaluate_call()
+            except Exception as exc:
+                logger.warning(
+                    f"[组件评估] {dimension_name} 维度评估异常，已跳过该维度: {exc}"
+                )
+                return None
+
         # --- 评估计划 ---
         if effective_plan:
-            result.plan_score = self.judger.evaluate_plan(
-                research_topic=cfg.topic,
-                plan=effective_plan
+            result.plan_score = _safe_judge(
+                lambda: self.judger.evaluate_plan(
+                    research_topic=cfg.topic,
+                    plan=effective_plan,
+                ),
+                "plan",
             )
 
         # --- 评估计划反思 ---
         if cfg.user_feedback and cfg.expected_intent:
-            result.plan_reflection_score = self.judger.evaluate_plan_reflection(
-                original_plan=plan_a,
-                user_feedback=cfg.user_feedback,
-                new_plan=plan_b,
-                actual_behavior=actual_behavior,
-                expected_intent=cfg.expected_intent,
+            result.plan_reflection_score = _safe_judge(
+                lambda: self.judger.evaluate_plan_reflection(
+                    original_plan=plan_a,
+                    user_feedback=cfg.user_feedback,
+                    new_plan=plan_b,
+                    actual_behavior=actual_behavior,
+                    expected_intent=cfg.expected_intent,
+                ),
+                "plan_reflection",
             )
 
         # --- 评估搜索查询 ---
@@ -279,40 +297,47 @@ class Evaluator:
         query_list = list(search_queries) if isinstance(search_queries, list) else []
 
         if query_list:
-            result.query_score = self.judger.evaluate_queries(
-                research_topic=cfg.topic,
-                queries=query_list,
-                reason="（内部推理未捕获；参见计划上下文）",
+            result.query_score = _safe_judge(
+                lambda: self.judger.evaluate_queries(
+                    research_topic=cfg.topic,
+                    queries=query_list,
+                    reason="（内部推理未捕获；参见计划上下文）",
+                ),
+                "query",
             )
 
             if effective_plan:
-                result.plan_query_alignment_score = (
-                    self.judger.evaluate_plan_query_alignment(
+                result.plan_query_alignment_score = _safe_judge(
+                    lambda: self.judger.evaluate_plan_query_alignment(
                         plan=effective_plan, queries=query_list
-                    )
+                    ),
+                    "plan_query_alignment",
                 )
 
         # --- 评估摘要保真度（核心改进：按 Query 关联）---
         web_search_results = phase2.get("web_search_result", [])
         summary_list = web_search_results if isinstance(web_search_results, list) else [web_search_results]
 
-        for query, summary in zip(query_list, summary_list):
+        for query_index, (query, summary) in enumerate(zip(query_list, summary_list)):
             if not query or not summary:
                 continue
 
             # 通过业务键（Query）精确获取数据，不再依赖脆弱的索引
             raw_pages_list = capture.get_raw_pages_by_query(query)
             if not raw_pages_list:
-                print(f"[WARN] Raw pages missing for query: {query}")
+                logger.warning(f"[组件评估] 未捕获到 query 对应的原始搜索页: {query}")
                 continue
 
             # 通常一个 query 对应一次搜索，取首个结果
             raw_pages = raw_pages_list[0]
 
-            score = self.judger.evaluate_summarization(
-                search_query=query,
-                raw_search_results=json.dumps(raw_pages, ensure_ascii=False, indent=2),
-                summary=str(summary),
+            score = _safe_judge(
+                lambda q=query, pages=raw_pages, s=summary: self.judger.evaluate_summarization(
+                    search_query=q,
+                    raw_search_results=json.dumps(pages, ensure_ascii=False, indent=2),
+                    summary=str(s),
+                ),
+                f"summarization#{query_index + 1}",
             )
             if score:
                 result.summarization_scores.append(score)
@@ -320,12 +345,15 @@ class Evaluator:
         # --- 评估反思 ---
         is_sufficient = phase2.get("is_sufficient")
         if is_sufficient is not None:
-            result.critique_score = self.judger.evaluate_critique(
-                research_topic=cfg.topic,
-                summaries="\n---\n".join(str(s) for s in summary_list),
-                is_sufficient=bool(is_sufficient),
-                knowledge_gap=phase2.get("knowledge_gap", ""),
-                follow_up_queries=phase2.get("follow_up_queries", []),
+            result.critique_score = _safe_judge(
+                lambda: self.judger.evaluate_critique(
+                    research_topic=cfg.topic,
+                    summaries="\n---\n".join(str(s) for s in summary_list),
+                    is_sufficient=bool(is_sufficient),
+                    knowledge_gap=phase2.get("knowledge_gap", ""),
+                    follow_up_queries=phase2.get("follow_up_queries", []),
+                ),
+                "critique",
             )
 
         # --- 评估引用 ---
@@ -333,8 +361,11 @@ class Evaluator:
         if report:
             sources = agent_result["sources"]
             if sources and sources != "[]":
-                result.citation_score = self.judger.evaluate_citations(
-                    sources=sources, report=report
+                result.citation_score = _safe_judge(
+                    lambda: self.judger.evaluate_citations(
+                        sources=sources, report=report
+                    ),
+                    "citation",
                 )
 
         return result
