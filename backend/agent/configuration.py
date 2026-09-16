@@ -65,7 +65,7 @@ class Configuration(BaseModel) :
     )
 
     query_generator_model : str = Field(
-        default="qwen3.7-flash",
+        default="qwen3.7-flash-2026-07-15",
         description="Agent查询生成的LLM的名称"
     )
 
@@ -74,9 +74,14 @@ class Configuration(BaseModel) :
         description="Agent 反思的LLM名称"
     )
 
+    reasoning_model: str = Field(
+        default="qwen3.8-max-0902",
+        description="Agent 草稿的LLM名称."
+    )
+
     answer_model: str = Field(
-        default_factory=get_default_model_id,
-        description="Agent 生成答案的LLM名称."
+        default="qwen3.8-max-0902",
+        description="agent 生成答案的LLM名称."
     )
 
     number_of_initial_queries: int = Field(

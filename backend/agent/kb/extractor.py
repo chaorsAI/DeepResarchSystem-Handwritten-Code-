@@ -27,7 +27,7 @@ class FactExtractor:
     从搜索结果摘要中提取结构化事实。
     """
 
-    def __init__(self, model_id="qwen3.7-flash-2026-07-15"):
+    def __init__(self, model_id="deepseek-v4-flash-0731"):
         self.model_id = model_id
 
     def extract(self, summary: str, research_topic: str = "") -> list[dict]:

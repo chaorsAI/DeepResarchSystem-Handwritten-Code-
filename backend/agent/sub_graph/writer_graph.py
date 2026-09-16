@@ -81,7 +81,7 @@ def _draft(state: OverallState, config: RunnableConfig) -> DraftModel:
     """
 
     configurable = Configuration.from_runnable_config(config)
-    reasoning_model = state.get("reasoning_model") or configurable.answer_model
+    reasoning_model = state.get("reasoning_model") or configurable.reasoning_model
     logger.info(f"[WriterAgent] drafting using model={reasoning_model}")
 
     feedback = state.get("critic_feedback", "")
