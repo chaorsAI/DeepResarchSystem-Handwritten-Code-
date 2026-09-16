@@ -112,7 +112,7 @@ def _generate_search(state : OverallState, config : RunnableConfig) -> QueryGene
 
     logger.info(f"LangGraph节点开始运行.....，配置：[{config}]")
     configuration = Configuration.runnable_config(config)
-    if state.get["initial_search_query_count"] is None:
+    if state.get("initial_search_query_count") is None:
         state["initial_search_query_count"] = configuration.number_of_initial_queries
 
     # ── KB/知识库检索 ──────────────────────────────────────────────
@@ -250,7 +250,15 @@ def _web_search(state: WebSearchState, config: RunnableConfig) -> OverallState:
         current_date=get_current_date(),
         web_search_result=web_search_result
     )
-    summary = JsonUtils.extract_pattern(summary, pattern="text")
+    # LLM 调用失败或返回空时，extract_pattern 会抛 TypeError；此处兜底用原始搜索结果
+    if not summary:
+        logger.warning(f"[ResearchAgent] web_searcher LLM 返回为空，使用原始搜索结果作为摘要")
+        summary = web_search_result
+    else:
+        summary = JsonUtils.extract_pattern(summary, pattern="text")
+        # extract_pattern 未匹配时返回 None，再次兜底
+        if not summary:
+            summary = web_search_result
 
     logger.info(f"搜索标题: {state['search_query']}")
     logger.debug(f"网络搜索结果: {summary}")

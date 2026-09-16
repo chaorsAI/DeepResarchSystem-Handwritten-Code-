@@ -10,14 +10,17 @@ class HookContext:
     """
     def __init__(self,
                  target: Tuple[Any, str],
-                 post_hook: Optional[Callable]):
+                 post_hook: Optional[Callable],
+                 error_hook: Optional[Callable] = None):
         """
         Args:
             target: (宿主对象, 方法名)
             post_hook: 调用后执行，签名: (result, args, kwargs) -> result
+            error_hook: 调用异常时执行，签名: (exc, args, kwargs)；不传则仅抛出原异常
         """
         self.target = target
         self.post_hook = post_hook
+        self.error_hook = error_hook
 
         # 线程安全的原始方法存储
         self._local = threading.local()

@@ -1,13 +1,14 @@
 # evaluator.py    Agent 评估 编排器
 
+from __future__ import annotations
 
 from backend.agent.configuration import Configuration
-from backend.agent.graph import graph
+from backend.agent.graph import graph, builder as main_builder
 from eval.judger import *
-from hook_context import HookContext
+from eval.hook_context import HookContext
 from backend.agent import agent
 
-from __future__ import annotations
+import asyncio
 import json
 import os
 import sys
@@ -25,6 +26,8 @@ from contextlib import ExitStack
 from loguru import logger
 
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import Command
 
 # ---------- 数据类 ----------
 @dataclass
@@ -96,9 +99,12 @@ class WebSearchCapture:
     def get_context(self) -> AbstractContextManager:
         """
         实现协议：返回一个激活 HookContext 的上下文管理器
+
+        注意：_web_search 节点实际调用的是 WebSearchAgent.astep（异步入口），
+        MCPAgent.step 从未被调用，因此 patch 目标必须是 "astep"
         """
         return HookContext(
-            target=(agent.WebSearchAgent, "step"),
+            target=(agent.WebSearchAgent, "astep"),
             post_hook=self.post_hook_handler
         )
 
@@ -108,14 +114,72 @@ class WebSearchCapture:
         注意：这个方法之所以叫 handler，是因为它是被动调用的。
         HookContext 约定了参数签名 (result, args, kwargs)。
         """
-        # 业务假设：WebSearchAgent.step(self, prompt)
-        if len(args) > 1:
+        # astep 定义为 astep(self, prompt, **kwargs)，但调用方使用
+        # astep(prompt=..., count=...) 关键字传参，prompt 需要从 kwargs 兜底提取
+        prompt = kwargs.get("prompt")
+        if prompt is None and len(args) > 1:
             prompt = args[1]
+        if prompt is None:
+            return result
+
+        # astep 是 async def：调用仅创建 coroutine，真正的搜索在调用方随后的
+        # asyncio.run() 中执行。裸 coroutine 不支持 done callback，
+        # 因此用捕获型协程包装：await 原协程 → 记录结果 → 透传返回值，
+        # 对调用方完全透明（asyncio.run 拿到的仍是同一份 pages）
+        if asyncio.iscoroutine(result):
+            # 注意：必须先把原始协程存入独立变量再定义闭包，
+            # 否则下方 result = _capturing() 重赋值后闭包自我 await
+            original_coro = result
+
+            async def _capturing():
+                pages = await original_coro
+                if pages is not None:
+                    self.raw_results.append({
+                        "query": prompt,
+                        "pages": pages
+                    })
+                return pages
+            result = _capturing()
+        elif result is not None:
+            # 同步返回路径（如缓存命中等潜在场景）直接捕获
             self.raw_results.append({
                 "query": prompt,
                 "pages": result
             })
         return result  # 必须返回 result，这是 Hook 契约的一部分
+
+    def get_raw_pages_by_query(self, query: str) -> List[Any]:
+        """
+        按查询词检索捕获的原始搜索结果页。
+
+        匹配策略依次降级：精确匹配 → 去空白归一化匹配 → 子串互含匹配。
+        兼容 LLM 生成的查询词与实际发送的 prompt 之间存在微小格式差异的情况。
+
+        Args:
+            query: 搜索查询词
+
+        Returns:
+            该查询对应的 pages 列表（每次捕获一个条目，按捕获顺序排列）
+        """
+        if not query:
+            return []
+
+        hits = [r["pages"] for r in self.raw_results if r["query"] == query]
+        if hits:
+            return hits
+
+        normalized = "".join(str(query).split())
+        hits = [
+            r["pages"] for r in self.raw_results
+            if "".join(str(r["query"]).split()) == normalized
+        ]
+        if hits:
+            return hits
+
+        return [
+            r["pages"] for r in self.raw_results
+            if str(query) in str(r["query"]) or str(r["query"]) in str(query)
+        ]
 
     def get_last(self) -> Dict[str, Any] | None:
         return self.raw_results[-1] if self.raw_results else None
@@ -194,14 +258,14 @@ class Evaluator:
 
         # --- 评估计划 ---
         if effective_plan:
-            result.plan_score = self.judge.evaluate_plan(
+            result.plan_score = self.judger.evaluate_plan(
                 research_topic=cfg.topic,
                 plan=effective_plan
             )
 
         # --- 评估计划反思 ---
         if cfg.user_feedback and cfg.expected_intent:
-            result.plan_reflection_score = self.judge.evaluate_plan_reflection(
+            result.plan_reflection_score = self.judger.evaluate_plan_reflection(
                 original_plan=plan_a,
                 user_feedback=cfg.user_feedback,
                 new_plan=plan_b,
@@ -214,15 +278,15 @@ class Evaluator:
         query_list = list(search_queries) if isinstance(search_queries, list) else []
 
         if query_list:
-            result.query_score = self.judge.evaluate_queries(
+            result.query_score = self.judger.evaluate_queries(
                 research_topic=cfg.topic,
                 queries=query_list,
-                rationale="（内部推理未捕获；参见计划上下文）",
+                reason="（内部推理未捕获；参见计划上下文）",
             )
 
             if effective_plan:
                 result.plan_query_alignment_score = (
-                    self.judge.evaluate_plan_query_alignment(
+                    self.judger.evaluate_plan_query_alignment(
                         plan=effective_plan, queries=query_list
                     )
                 )
@@ -244,7 +308,7 @@ class Evaluator:
             # 通常一个 query 对应一次搜索，取首个结果
             raw_pages = raw_pages_list[0]
 
-            score = self.judge.evaluate_summarization(
+            score = self.judger.evaluate_summarization(
                 search_query=query,
                 raw_search_results=json.dumps(raw_pages, ensure_ascii=False, indent=2),
                 summary=str(summary),
@@ -255,7 +319,7 @@ class Evaluator:
         # --- 评估反思 ---
         is_sufficient = phase2.get("is_sufficient")
         if is_sufficient is not None:
-            result.critique_score = self.judge.evaluate_critique(
+            result.critique_score = self.judger.evaluate_critique(
                 research_topic=cfg.topic,
                 summaries="\n---\n".join(str(s) for s in summary_list),
                 is_sufficient=bool(is_sufficient),
@@ -268,7 +332,7 @@ class Evaluator:
         if report:
             sources = agent_result["sources"]
             if sources and sources != "[]":
-                result.citation_score = self.judge.evaluate_citations(
+                result.citation_score = self.judger.evaluate_citations(
                     sources=sources, report=report
                 )
 
@@ -296,13 +360,22 @@ class Evaluator:
     def _invoke_search_agent_feedback(
             self,
             cfg: TopicCfg,
-            capture_hooks: List[CaptureHook] | None = None  # 新增：钩子插槽
+            capture_hooks: List[CaptureHook] | None = None  # 钩子插槽
     ) -> dict:
-        """调用 agent，可选择在计划确认阶段模拟用户反馈。
+        """调用 agent（走主图完整流程），在计划确认阶段模拟用户反馈。
+
+        适配主图的 LangGraph interrupt 机制：
+          1. 首次 invoke → generate_plan → 在确认节点 interrupt 暂停，得到 plan_a
+          2. Command(resume=...) 注入用户反馈恢复执行：
+             - 反馈为 confirm 类 → 计划确认，直接进入研究（direct_proceed）
+             - 反馈为调整建议 → 重生成计划后再次 interrupt 暂停，得到 plan_b
+          3. 再次 Command(resume="confirm") 恢复，进入研究阶段
+
+        使用 MemorySaver checkpointer（单进程内存即可），无需外部 Redis。
         支持注入捕获钩子以拦截内部调用（如搜索）。
 
         返回一个包含以下键的字典：
-            plan_a、plan_b、actual_behavior、report、sources、phase2_state
+            plan_a、plan_b、actual_behavior、report、sources、phase1_state、phase2_state
         """
         config = {
             "configurable": {
@@ -312,91 +385,63 @@ class Evaluator:
             }
         }
 
-        # ---- 阶段 1：触发计划生成 ----
-        phase1_state = graph.invoke(
-            {"messages": [HumanMessage(content=cfg.topic)]},
-            config=config,
-        )
-        plan_a = phase1_state.get("plan", "")
+        # 每次评估独立编译图 + 独立 checkpointer，避免跨主题状态串扰
+        hitl_graph = main_builder.compile(checkpointer=MemorySaver())
 
         # 准备上下文栈（用于管理多个钩子）
         stack = ExitStack()
 
         try:
-            # 如果传入了钩子，在进入主逻辑前全部激活
+            # 如果传入了钩子，在进入主逻辑前全部激活（需覆盖整个研究阶段）
             if capture_hooks:
                 for hook in capture_hooks:
                     stack.enter_context(hook.get_context())
 
-            # ---- 核心逻辑：开始监控 ----
-            if cfg.user_feedback is None:
-                # 向后兼容的两阶段自动确认流程
-                phase2_state = graph.invoke(
-                    {
-                        "messages": [
-                            HumanMessage(content=cfg.topic),
-                            *(phase1_state.get("plan_messages", [])),
-                            HumanMessage(content="需求确认"),
-                        ],
-                        "plan": plan_a,
-                        "plan_status": "confirmed",
-                    },
-                    config=config,
-                )
-                actual_behavior = "direct_proceed"
-                plan_b = ""
+            # ---- 阶段 1：触发计划生成，interrupt 暂停等待确认 ----
+            phase1_state = hitl_graph.invoke(
+                {
+                    "messages": [HumanMessage(content=cfg.topic)],
+                    "initial_search_query_count": cfg.initial_search_query_count,
+                    "max_research_loops": cfg.max_research_loops,
+                    "research_loop_count": 0,
+                    "number_of_ran_queries": 0,
+                },
+                config=config,
+            )
+            plan_a = phase1_state.get("plan", "")
+
+            # ---- 阶段 2：注入用户反馈恢复执行 ----
+            # 代码级硬约束：主图仅 resume 值为 "confirm" 才继续，其余文本触发重规划
+            resume_value = cfg.user_feedback if cfg.user_feedback is not None else "confirm"
+            phase2_state = hitl_graph.invoke(Command(resume=resume_value), config=config)
+
+            if phase2_state.get("__interrupt__"):
+                # 反馈触发重规划：interrupt 再次暂停，plan_b 为重新生成的计划
+                actual_behavior = "replan_then_proceed"
+                plan_b = phase2_state.get("plan", "")
+                # ---- 阶段 3：确认重规划后的新计划（恢复执行进入研究） ----
+                phase2_state = hitl_graph.invoke(Command(resume="confirm"), config=config)
             else:
-                # ---- 阶段 2：发送用户反馈 ----
-                phase2_state = graph.invoke(
-                    {
-                        "messages": [
-                            HumanMessage(content=cfg.topic),
-                            *(phase1_state.get("plan_messages", [])),
-                            HumanMessage(content=cfg.user_feedback),
-                        ],
-                        "plan": plan_a,
-                        "plan_status": "confirmed",
-                    },
-                    config=config,
-                )
-
-                plan_status_after_p2 = phase2_state.get("plan_status", "")
-                if plan_status_after_p2 == "unconfirmed":
-                    actual_behavior = "replan_then_proceed"
-                    plan_b = phase2_state.get("plan", "")
-                    # ---- 阶段 3：确认重新计划后的结果（研究） ----
-                    # 注意：这里不再需要手动 patch/unpatch
-                    phase2_state = graph.invoke(
-                        {
-                            "messages": [
-                                HumanMessage(content=cfg.topic),
-                                *(phase2_state.get("plan_messages", [])),
-                                HumanMessage(content="需求确认"),
-                            ],
-                            "plan": plan_b,
-                            "plan_status": "confirmed",
-                        },
-                        config=config,
-                    )
-                elif any(kw in cfg.user_feedback for kw in ["需求确认", "开始研究"]):
+                plan_b = ""
+                if cfg.user_feedback is None:
                     actual_behavior = "direct_proceed"
-                    plan_b = ""
+                elif str(cfg.user_feedback).strip() == "confirm":
+                    actual_behavior = "direct_proceed"
                 else:
+                    # 反馈非 confirm 但未触发重规划（理论仅在边界情况下出现）
                     actual_behavior = "llm_proceed"
-                    plan_b = ""
-            # ---- 核心逻辑：结束监控 ----
-
         finally:
             # 确保无论成功或异常，所有钩子都被正确关闭（Unpatch）
             stack.close()
 
-        # 提取最终报告
-        messages = phase2_state.get("messages", [])
-        report = ""
-        for msg in reversed(messages):
-            if isinstance(msg, AIMessage) and msg.content and len(msg.content) > 200:
-                report = msg.content
-                break
+        # 提取最终报告：优先 report_draft（polish 产物），其次最后一条长 AIMessage
+        report = phase2_state.get("report_draft") or ""
+        if not report:
+            messages = phase2_state.get("messages", [])
+            for msg in reversed(messages):
+                if isinstance(msg, AIMessage) and msg.content and len(msg.content) > 200:
+                    report = msg.content
+                    break
 
         sources = json.dumps(
             phase2_state.get("sources_gathered", []),

@@ -20,6 +20,21 @@ Usage:
     results = store.query("AI编程助手发展趋势", top_k=10)
 """
 
+from __future__ import annotations
+
+import json
+import os
+import time
+import asyncio
+from datetime import datetime
+from typing import Any, Optional
+import math
+
+import requests
+from loguru import logger
+from pymilvus import MilvusClient
+from pymilvus.milvus_client.index import IndexParams
+
 from backend.agent.exceptions import (
     KBConnectionError,
     KBEmbeddingError,
@@ -29,25 +44,10 @@ from backend.agent.exceptions import (
 from backend.agent.kb.lifecycle import CATEGORY_TTL
 
 
-from __future__ import annotations
-import json
-import os
-import time
-import asyncio
-from datetime import datetime
-from typing import Any, Optional
-import requests
-import math
-
-from loguru import logger
-from pymilvus import MilvusClient
-from pymilvus.milvus_client.index import IndexParams
-
-
 # ── constants ─────────────────────────────────────────────────────────
 COLLECTION_NAME = "research_facts"
 DEFAULT_EMBEDDING_DIM = 1024
-DEFAULT_EMBEDDING_MODEL = "text-embedding-v3"
+DEFAULT_EMBEDDING_MODEL = "qwen3.7-text-embedding"
 
 # ── FactStore ─────────────────────────────────────────────────────────
 class FactStore:
@@ -61,7 +61,8 @@ class FactStore:
         embedding_dim: int | None = None,
         embedding_model: str | None = None,
     ):
-        self.uri = uri or os.getenv("MILVUS_URI", "http://localhost:19530")
+        self.uri = "http://localhost:19530"
+        # uri or os.getenv("MILVUS_URI", "http://localhost:19530")
         self.collection = collection
         self.embedding_dim = embedding_dim or int(
             os.getenv("EMBEDDING_DIM", str(DEFAULT_EMBEDDING_DIM))
@@ -214,13 +215,13 @@ class FactStore:
                     decay_factor = max(0.1, decay_factor) if category != "historical" else 1.0
                     confidence = raw_confidence * confidence * decay_factor
 
-            orig_idx = cand.get("_orig_idx")
-
             hits.append({
                 "fact": entity.get("fact_text", ""),
                 "source_url": entity.get("source_url", ""),
                 "research_topic": entity.get("research_topic", ""),
                 "confidence": round(confidence, 2),
+                # 向量相似度得分（1 - cosine distance），供调用方按相关度排序/展示
+                "relevance": round(cand["distance_score"], 3),
                 "created_at": created,
                 "age_days": round(age_days, 1),
                 "category": entity.get("category", "strategy"),
@@ -329,7 +330,7 @@ class FactStore:
           - EMBEDDING_API_KEY → APP_TOKEN（fallback）
         """
         base_url = os.getenv("EMBEDDING_BASE_URL") or os.getenv("LLM_BASE_URL")
-        api_key = os.getenv("EMBEDDING_API_KEY") or os.getenv("APP_TOKEN")
+        api_key = os.getenv("EMBEDDING_API_KEY") or os.getenv("LLM_API_KEY")
 
         if not base_url:
             raise KBConfigError(

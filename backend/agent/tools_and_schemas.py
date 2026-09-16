@@ -6,7 +6,7 @@ class SearchQueryList(BaseModel):
     query: List[str] = Field(
         description="用于web搜索的搜索查询列表."
     )
-    reason: str = Field(
+    rationale: str = Field(
         description="简要解释为什么这些问题与研究主题相关."
     )
 

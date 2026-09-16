@@ -28,9 +28,9 @@ def load_available_models_from_env() :
     if not model_json :
         # 兜底模型
         return [
-            ModelConfig(id="qwen3.6-flash", name="Qwen-Flash", icon="Zap", icon_color="yellow-400"),
-            ModelConfig(id="qwen3.6-plus", name="Qwen-Plus", icon="Zap", icon_color="green-400"),
-            ModelConfig(id="qwen3.7-max", name="Qwen-Max", icon="Cpu", icon_color="blue-400")
+            ModelConfig(id="qwen3.8-flash", name="Qwen-Flash", icon="Zap", icon_color="yellow-400"),
+            ModelConfig(id="kimi-k3", name="kimi-k3", icon="Zap", icon_color="green-400"),
+            ModelConfig(id="qwen3.8-max-0902", name="Qwen-Max", icon="Cpu", icon_color="blue-400")
         ]
 
     try:
@@ -39,9 +39,9 @@ def load_available_models_from_env() :
     except Exception as e :
         print(f"警告: 解析AVAILABLE_MODELS失败，使用默认模型列表。错误: {e}")
         return [
-            ModelConfig(id="qwen3.6-flash", name="Qwen-Flash", icon="Zap", icon_color="yellow-400"),
-            ModelConfig(id="qwen3.6-plus", name="Qwen-Plus", icon="Zap", icon_color="green-400"),
-            ModelConfig(id="qwen3.7-max", name="Qwen-Max", icon="Cpu", icon_color="blue-400")
+            ModelConfig(id="qwen3.8-flash", name="Qwen-Flash", icon="Zap", icon_color="yellow-400"),
+            ModelConfig(id="kimi-k3", name="kimi-k3", icon="Zap", icon_color="green-400"),
+            ModelConfig(id="qwen3.8-max-0902", name="Qwen-Max", icon="Cpu", icon_color="blue-400")
         ]
 
 def get_default_model_id() :
@@ -49,11 +49,11 @@ def get_default_model_id() :
     models = load_available_models_from_env()
     if models :
         return models[-1].id
-    return "qwen3.7-max"  # 兜底默认值
+    return "qwen3.8-max-0902"  # 兜底默认值
 
 
 def get_judge_model_id() -> str:
-    return MODEL_ID_JUDEG  # LLM as Judge 默认值
+    return MODEL_ID_JUDGE  # LLM as Judge 默认值
 
 class Configuration(BaseModel) :
     """Agent 配置"""
@@ -65,12 +65,12 @@ class Configuration(BaseModel) :
     )
 
     query_generator_model : str = Field(
-        default_factory=get_default_model_id,
+        default="qwen3.7-flash",
         description="Agent查询生成的LLM的名称"
     )
 
     reflection_model: str = Field(
-        default_factory=get_default_model_id,
+        default="kimi-k3",
         description="Agent 反思的LLM名称"
     )
 
@@ -109,5 +109,11 @@ class Configuration(BaseModel) :
         values = {k: v for k, v in raw_values.items() if v is not None}
 
         return cls(**values)
+
+    # 兼容历史调用名：graph.py 与子图均调用 from_runnable_config，统一委托到 runnable_config
+    @classmethod
+    def from_runnable_config(cls, config : Optional[RunnableConfig] = None) -> "Configuration" :
+        """runnable_config 的语义等价别名，保留以兼容现有调用方"""
+        return cls.runnable_config(config)
 
 

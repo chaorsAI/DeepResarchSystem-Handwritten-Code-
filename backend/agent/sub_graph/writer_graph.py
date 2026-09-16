@@ -12,8 +12,6 @@
 
 这三步流程取代了原图中的单节点 final_answer，通过迭代改进生成更高质量的报告。
 """
-from typer.cli import state
-
 from backend.agent.agent import Agent, JsonAgent
 from backend.agent.configuration import Configuration
 from backend.agent.constant import SUB_WRITER_AGENT
@@ -62,13 +60,13 @@ def _outline(state: OverallState, config: RunnableConfig) -> dict:
     logger.info(f"[WriterAgent] outline using model={reasoning_model}")
 
     agent = Agent(model_id=reasoning_model)
-    agent.step_prompt(outline_instructions)
+    agent.set_step_prompt(outline_instructions)
     raw = agent.step(
         research_topic=get_research_topic(state["messages"]),
         research_proposal=state.get("plan", ""),
         summaries="\n---\n\n".join(state["web_search_result"])
     )
-    outline =- JsonUtils.extract_pattern(raw, pattern="markdown")
+    outline = JsonUtils.extract_pattern(raw, pattern="markdown")
     logger.info(f"[WriterAgent] outline 已生成 ({len(outline)} 字)")
 
     return {

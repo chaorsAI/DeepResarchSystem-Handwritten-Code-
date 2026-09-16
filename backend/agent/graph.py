@@ -8,53 +8,32 @@
 原有的单体图重构，每个阶段都成为一个自包含、可独立测试的子图。
 """
 
-from typer.cli import state
-
-from backend.agent.agent import JsonAgent
 from backend.agent.constant import *
 from backend.agent.state import *
 from backend.agent.configuration import *
-from backend.agent.tools_and_schemas import (
-    SearchQueryList,
-    Reflection,
-    PlanReflection
-)
 from backend.agent.prompts import (
-    query_writer_instructions,
-    web_searcher_instructions,
-    reflection_instructions,
     answer_instructions,
-    plan_instructions,
-    plan_reflection_instructions
+    plan_instructions
 )
 from backend.agent.utils import (
     get_current_date,
-    get_research_topic,
-    resolve_urls,
-    get_last_user_response
+    get_research_topic
 )
-from backend.agent.agent import (
-    Agent,
-    JsonAgent,
-    WebSearchAgent
-)
+from backend.agent.agent import Agent
 from backend.agent.jsonUtils import *
 from backend.agent.sub_graph import (
     research_agent_graph,
     writer_agent_graph
 )
 
+import os
 from loguru import logger
-import json
 from IPython.display import Image, display
 
-
-from langgraph.graph import StateGraph
-from langchain_core.runnables import RunnableConfig
-from langgraph.types import Send
-from langchain_core.messages import AIMessage
-from langgraph.types import interrupt
 from langgraph.graph import StateGraph, START, END
+from langchain_core.runnables import RunnableConfig
+from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.types import Send, interrupt
 
 ######---Agent 图定义 ---######
 # ---节点事件定义
@@ -72,16 +51,23 @@ def generate_plan(state: OverallState, config: RunnableConfig) -> OverallState:
         包含计划状态更新的字典，包括plan和plan_status键
     """
 
-    logger.info("正在生成计划...")
+    logger.info("[Plan] 正在生成计划...")
     if state.get("plan_status", "unconfirmed") != "unconfirmed":
         return {}
 
     configurable = Configuration.from_runnable_config(config)
     agent = Agent(model_id=configurable.query_generator_model)
     agent.set_step_prompt(plan_instructions)
+
+    # 历史计划与用户反馈（重规划时由 search_replan 写入 plan_messages），供重新生成时参考
+    plan_history = [msg.content for msg in (state.get("plan_messages") or [])]
+    research_topic = get_research_topic(state["messages"])
+    if plan_history:
+        research_topic = f"{research_topic}\n\n历史计划与用户反馈：\n" + "\n".join(plan_history)
+
     response = agent.step(
         current_date=get_current_date(),
-        research_topic=get_research_topic(state["messages"], [msg.content for msg in state["plan_messages"]]),
+        research_topic=research_topic,
         research_proposal=state.get("plan", "")
     )
     response = JsonUtils.extract_pattern(response, pattern="markdown")
@@ -95,12 +81,12 @@ def generate_plan(state: OverallState, config: RunnableConfig) -> OverallState:
 
 def evaluate_plan(state: OverallState, config: RunnableConfig) -> ReflectionState:
     """
-    评估研究计划的节点
+    评估研究计划，条件路由到下一节点。
 
-    分析当前计划并根据用户反馈决定下一步行动：
-    - 如果用户确认计划，继续生成查询
-    - 如果用户需要修改计划，重新生成
-    - 如果用户未确认，等待确认
+    路由规则（代码级硬约束，不依赖关键词匹配/LLM 意图识别）：
+    - plan_status 为 unconfirmed → 前往计划确认节点（interrupt 等待用户反馈）
+    - plan 为空 → 前往重规划节点
+    - 其余（计划已确认）→ 进入研究子图
 
     Args:
         state: 包含计划信息的当前图状态
@@ -109,7 +95,6 @@ def evaluate_plan(state: OverallState, config: RunnableConfig) -> ReflectionStat
     Returns:
         字符串字面量，指示下一个要访问的节点
     """
-    configurable = Configuration.from_runnable_config(config)
     plan = state.get("plan", None)
     if state.get("plan_status", "unconfirmed") == "unconfirmed":
         logger.info("等待用户确认...")
@@ -118,22 +103,9 @@ def evaluate_plan(state: OverallState, config: RunnableConfig) -> ReflectionStat
     if not plan:
         logger.info("没有计划需要评估。")
         return SEARCH_REPLAN
-    else:
-        context = get_last_user_response(state["messages"])
-        # 用户意图明确
-        if "开始研究" in context or "需求确认" in context:
-            return GENERATE_SEARCH_NODE
 
-        # 无程序化关键词，需要进行用户意图识别
-        agent = JsonAgent(model_id=configurable.query_generator_model, keys=PlanReflection)
-        agent.set_step_prompt(plan_reflection_instructions)
-        result = agent.step(
-            research_proposal=state.get("plan", ""),
-            context=context,
-        )
-        if result.satisfy:
-            return GENERATE_SEARCH_NODE
-        return SEARCH_REPLAN
+    logger.info("计划已确认，进入研究子图。")
+    return RESEARCH_AGENT_NODE
 
 def final_answer(state: OverallState, config: RunnableConfig):
     """
@@ -232,34 +204,59 @@ builder = StateGraph(OverallState, context_schema=Configuration)
 
 # 图节点
 builder.add_node(GENERATE_PLAN_NODE, generate_plan)
-# 人类干预：Human-in-the-loop
-# 方法1：手动模拟节点：业务层忙等，节点不退出，执行线程被持续占用。处理不好容易出死锁
-# 等待确认，不做任何额外处理；用户确认后转发 state
-builder.add_node(AWAITING_PLAN_CONFIRMATION, lambda state, config: state)
-# 重新规划，忽略传入的 state，返回新的状态片段。
-# LangGraph会自动将这个返回值合并（merge）到全局状态中。标记当前计划为“未确认”，通常用于用户拒绝原计划后，触发重新规划的逻辑。
-builder.add_node(SEARCH_REPLAN, lambda state, config: {"plan_status": "unconfirmed"})
 
-# 方法2：LangGraph 官方 interrupt 机制。能缩小范围明确用户意图，减少LLM意图识别的成本
-# def awaiting_plan_confirmation(state: OverallState):
-#     # interrupt的参数会直接透传给前端，返回值就是用户的输入
-#     feedback = interrupt({
-#         "type": "plan_confirm",
-#         "current_plan":state.get("plan"),
-#         "prompt": "请确认当前执行计划，同意请输入confirm，拒绝请输入reject"
-#     })
-#
-#     # 将用户反馈写入状态，供下游节点使用
-#     return {"user_feedback": feedback}
-#
-# # 基于用户真实反馈决策
-# def search_replan(state: OverallState):
-#     if state["user_feedback"] == "reject":
-#         return {"plan_status": "unconfirmed", "plan": None}  # 清空旧计划触发重规划
-#     return {"plan_status": "confirmed"}
-#
-# builder.add_node(AWAITING_PLAN_CONFIRMATION, awaiting_plan_confirmation)
-# builder.add_node(SEARCH_REPLAN, search_replan)
+# 人类干预：Human-in-the-loop
+# 采用 LangGraph 官方 interrupt 机制：执行到此处暂停并持久化状态，
+# 用户通过 Command(resume=...) 恢复，返回值即用户输入，写入 user_feedback
+def awaiting_plan_confirmation(state: OverallState):
+    """
+    计划确认节点：中断执行等待用户反馈。
+
+    interrupt 的入参透传给调用方（CLI/前端）渲染确认界面，
+    Command(resume=...) 的值作为用户反馈返回。
+
+    Args:
+        state: 包含计划信息的当前图状态
+
+    Returns:
+        包含 user_feedback 的状态更新
+    """
+    feedback = interrupt({
+        "type": "plan_confirm",
+        "current_plan": state.get("plan", ""),
+        "prompt": "请确认当前执行计划：输入 confirm 继续；输入 reject 或直接描述调整建议，将重新生成计划",
+    })
+    return {"user_feedback": feedback}
+
+# 重规划节点：消化用户反馈，决定确认继续还是重新生成计划
+def search_replan(state: OverallState):
+    """
+    基于用户真实反馈决策（代码级硬约束：仅 resume 值为 confirm 才继续）。
+
+    - confirm → 计划标记为已确认，下游 evaluate_plan 直接路由到研究子图
+    - 其他（reject 或调整建议文本）→ 清空旧计划，反馈写入 plan_messages，
+      触发 generate_plan 吸收反馈重新生成
+
+    Args:
+        state: 包含 user_feedback 的当前图状态
+
+    Returns:
+        计划状态更新字典
+    """
+    feedback = str(state.get("user_feedback", "")).strip()
+    if feedback == "confirm":
+        logger.info("用户已确认计划。")
+        return {"plan_status": "confirmed"}
+
+    logger.info(f"用户反馈调整计划: {feedback[:80]}")
+    return {
+        "plan": "",
+        "plan_status": "unconfirmed",
+        "plan_messages": [HumanMessage(content=f"用户对计划的反馈：{feedback}")],
+    }
+
+builder.add_node(AWAITING_PLAN_CONFIRMATION, awaiting_plan_confirmation)
+builder.add_node(SEARCH_REPLAN, search_replan)
 
 # 子图节点
 builder.add_node(RESEARCH_AGENT_NODE, research_agent_graph)
@@ -269,6 +266,8 @@ builder.add_node(WRITER_AGENT_NODE, writer_agent_graph)
 builder.add_edge(START, GENERATE_PLAN_NODE)
 # 条件边：人类干预是否认可研究计划
 builder.add_conditional_edges(GENERATE_PLAN_NODE, evaluate_plan, [RESEARCH_AGENT_NODE, SEARCH_REPLAN, AWAITING_PLAN_CONFIRMATION])
+# 计划确认节点统一转入重规划节点：由 search_replan 消化 user_feedback 后决定确认继续或重新生成
+builder.add_edge(AWAITING_PLAN_CONFIRMATION, SEARCH_REPLAN)
 # 重新生成计划
 builder.add_edge(SEARCH_REPLAN, GENERATE_PLAN_NODE)
 # 子话题并行搜索
@@ -278,4 +277,7 @@ builder.add_edge(WRITER_AGENT_NODE, END)
 # 图编译
 graph = builder.compile(name=DEEP_RESEARCH_AGENT)
 
-display(Image(graph.get_graph().draw_mermaid_png(output_file_path='./graph_images/MAS_plan.png')))
+# 使用基于 __file__ 的绝对路径，避免依赖当前工作目录
+_GRAPH_IMAGES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "graph_images")
+os.makedirs(_GRAPH_IMAGES_DIR, exist_ok=True)
+display(Image(graph.get_graph().draw_mermaid_png(output_file_path=os.path.join(_GRAPH_IMAGES_DIR, "MAS_plan.png"))))

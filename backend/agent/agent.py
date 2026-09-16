@@ -134,10 +134,10 @@ def get_web_search_rate_limiter(max_qps: float = None) -> TokenBucketRateLimiter
 
 class Agent :
     step_prompt = """{prompt}"""
-    def __init__(self, model_id="qwen2.5-72b-instruct") :
+    def __init__(self, model_id="qwen3.8-max") :
         self.llm = OpenAICompatibleLLM(model_id=model_id)
 
-    def __call(self, prompt) :
+    def __call__(self, prompt) :
         response = self.llm.generate_response(prompt)
         return response
 
@@ -155,8 +155,8 @@ class Agent :
             except Exception as e :
                 logger.error(f"大模型调用错误：{e}\n{traceback.format_exc()}")
                 continue
-
-            return response
+        # retry 耗尽或成功跳出循环后统一返回；原代码缩进导致该行不可达
+        return response
 
     def post_process(self, response):
         return response
